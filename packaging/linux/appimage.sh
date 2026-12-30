@@ -49,8 +49,15 @@ here=$(dirname "$(readlink -f "$0")")
 export HORIZON_LAUNCHER_NO_SELF_UPDATE=1
 bin="$here/usr/bin/horizon-launcher"
 updater="$here/usr/lib/oxidium/appimage-updater.sh"
+# The updater is the entry point: it execs the embedded launcher when no
+# update applies and execs the new AppImage after installing one. AppRun
+# must not resume afterwards, or the old launcher would relaunch after the
+# new one exits. Test-mode overrides are stripped so a normal launch cannot
+# be redirected through the environment.
+unset OXIDIUM_UPDATE_TEST_MODE OXIDIUM_UPDATE_API OXIDIUM_UPDATE_BASE_URL \
+  OXIDIUM_UPDATE_REPO OXIDIUM_APPIMAGE_ASSET OXIDIUM_UPDATE_LOG
 if [ -x "$updater" ]; then
-  OXIDIUM_LAUNCHER_BIN="$bin" "$updater" "$@" || true
+  OXIDIUM_LAUNCHER_BIN="$bin" exec "$updater" "$@"
 fi
 exec "$bin" "$@"
 EOF

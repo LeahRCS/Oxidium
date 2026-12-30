@@ -45,7 +45,7 @@ if [ "${{1:-}}" = "--appimage-extract-and-run" ] && [ "${{2:-}}" = "--version" ]
   printf '%s\\n' 'horizon-launcher {latest}'
   exit 0
 fi
-printf '%s\\n' launched > "$OXIDIUM_TEST_MARKER"
+printf '%s\\n' launched >> "$OXIDIUM_TEST_MARKER"
 """,
     )
 
@@ -54,7 +54,10 @@ printf '%s\\n' launched > "$OXIDIUM_TEST_MARKER"
         digest = "0" * 64
     (release / "SHA256SUMS").write_text(f"{digest}  {ASSET}\n")
     metadata = root / "release.json"
-    metadata.write_text('{"tag_name":"launcher@' + latest + '"}\n')
+    # A newer non-launcher release must not stall the channel.
+    metadata.write_text(
+        '[{"tag_name":"docs-2026"},{"tag_name":"launcher@' + latest + '"}]\n'
+    )
 
     env = os.environ.copy()
     env.update(
@@ -65,6 +68,7 @@ printf '%s\\n' launched > "$OXIDIUM_TEST_MARKER"
             "OXIDIUM_UPDATE_BASE_URL": release.as_uri(),
             "OXIDIUM_UPDATE_LOG": str(root / "update.log"),
             "OXIDIUM_TEST_MARKER": str(marker),
+            "OXIDIUM_UPDATE_TEST_MODE": "1",
             "HOME": str(root / "home"),
         }
     )
@@ -94,7 +98,8 @@ def test_upgrade() -> None:
         assert completed.returncode == 0, completed.stderr
         assert self_image.read_bytes() == candidate
         assert (Path(str(self_image) + ".previous")).read_bytes() == before
-        assert marker.read_text().strip() == "launched"
+        # Exactly one launch: new image runs, old never resumes.
+        assert marker.read_text().splitlines() == ["launched"]
         assert "installed 0.2.29" in (root / "update.log").read_text()
     finally:
         temp.cleanup()
@@ -125,8 +130,64 @@ def test_bad_checksum_is_refused() -> None:
         temp.cleanup()
 
 
+
+def test_ownerless_stale_lock_is_recovered() -> None:
+    temp, root, self_image, candidate, marker, env = fixture("0.2.28", "0.2.29")
+    try:
+        lock = Path(str(self_image) + ".update.lock")
+        lock.mkdir()  # crash between mkdir and writing the pid
+        old = lock.stat().st_mtime - 3600
+        os.utime(lock, (old, old))
+        completed = subprocess.run(
+            ["sh", str(UPDATER)], env=env, capture_output=True, text=True
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert self_image.read_bytes() == candidate.read_bytes()
+        assert marker.read_text().splitlines() == ["launched"]
+    finally:
+        temp.cleanup()
+
+
+def test_fresh_ownerless_lock_skips_update_but_launches() -> None:
+    temp, root, self_image, candidate, marker, env = fixture("0.2.28", "0.2.29")
+    try:
+        before = self_image.read_bytes()
+        Path(str(self_image) + ".update.lock").mkdir()
+        completed = subprocess.run(
+            ["sh", str(UPDATER)], env=env, capture_output=True, text=True
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert self_image.read_bytes() == before
+        assert not marker.exists()
+        assert "horizon-launcher 0.2.28" in completed.stdout
+    finally:
+        temp.cleanup()
+
+
+def test_recent_check_is_throttled() -> None:
+    temp, root, self_image, candidate, marker, env = fixture("0.2.28", "0.2.29")
+    try:
+        before = self_image.read_bytes()
+        state = root / "home" / ".local" / "state" / "oxidium"
+        state.mkdir(parents=True)
+        import time
+
+        (state / "last-update-check").write_text(str(int(time.time())) + "\n")
+        completed = subprocess.run(
+            ["sh", str(UPDATER)], env=env, capture_output=True, text=True
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert self_image.read_bytes() == before
+        assert not marker.exists()
+    finally:
+        temp.cleanup()
+
+
 if __name__ == "__main__":
     test_upgrade()
     test_downgrade_is_refused()
     test_bad_checksum_is_refused()
+    test_ownerless_stale_lock_is_recovered()
+    test_fresh_ownerless_lock_skips_update_but_launches()
+    test_recent_check_is_throttled()
     print("Oxidium AppImage updater tests passed")
